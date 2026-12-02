@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Flight Radar</title>
+  
+  <!-- Leaflet Map CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: #1e293b;
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #334155;
+      z-index: 1000;
+    }
+    .title { font-size: 1.1rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, button {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 0.9rem;
+    }
+    input { width: 105px; }
+    button {
+      background: #2563eb;
+      border-color: #2563eb;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { background: #1d4ed8; }
+    button.secondary { background: #334155; border-color: #475569; }
+    button.secondary:hover { background: #475569; }
+    #status { font-size: 0.85rem; color: #94a3b8; }
+    #map { flex: 1; width: 100%; }
+
+    /* Custom Plane Marker */
+    .plane-icon {
+      font-size: 22px;
+      line-height: 22px;
+      text-align: center;
+      color: #38bdf8;
+      text-shadow: 0 0 4px #000;
+      transition: transform 0.3s linear;
+    }
+    .leaflet-popup-content-wrapper {
+      background: #1e293b;
+      color: #f8fafc;
+      border-radius: 8px;
+    }
+    .leaflet-popup-tip { background: #1e293b; }
+    .popup-table { font-size: 0.85rem; line-height: 1.5; }
+    .popup-table strong { color: #38bdf8; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="title">✈️ Local Sky Radar</div>
+    <div class="controls">
+      <label>Lat: <input type="number" id="lat" step="0.0001" /></label>
+      <label>Lon: <input type="number" id="lon" step="0.0001" /></label>
+      <label>Radius (nm): <input type="number" id="radius" value="25" min="5" max="250" style="width:70px;" /></label>
+      <button onclick="updateLocation()">Set Location</button>
+      <button class="secondary" onclick="useMyGPS()">📍 Use GPS</button>
+    </div>
+    <div id="status">Loading radar...</div>
+  </header>
+
+  <div id="map"></div>
+
+  <!-- Leaflet Map JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <script>
+    // 1. SET YOUR DEFAULT HOME COORDINATES HERE
+    const DEFAULT_LAT = 51.2833; // Example: Fleet, UK
+    const DEFAULT_LON = -0.8414;
+    const REFRESH_MS = 10000;    // Refresh every 10 seconds
+
+    let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
+    let currentLon = parseFloat(localStorage.getItem('radar_lon')) || DEFAULT_LON;
+    let currentRadius = parseInt(localStorage.getItem('radar_rad')) || 25;
+
+    document.getElementById('lat').value = currentLat;
+    document.getElementById('lon').value = currentLon;
+    document.getElementById('radius').value = currentRadius;
+
+    // 2. INITIALIZE MAP (Dark Theme)
+    const map = L.map('map').setView([currentLat, currentLon], 10);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      attribution: '&copy; OpenStreetMap &copy; CARTO | Data: adsb.lol',
+      maxZoom: 18
+    }).addTo(map);
+
+    // Home marker & range circle
+    let homeMarker = L.circleMarker([currentLat, currentLon], {
+      radius: 6, color: '#ef4444', fillColor: '#ef4444', fillOpacity: 1
+    }).addTo(map).bindPopup("Your Radar Center");
+
+    let rangeCircle = L.circle([currentLat, currentLon], {
+      radius: currentRadius * 1852, // Convert nautical miles to meters
+      color: '#38bdf8',
+      weight: 1,
+      fillOpacity: 0.05
+    }).addTo(map);
+
+    let aircraftMarkers = {};
+
+    // 3. FETCH LIVE FLIGHTS FROM ADSB.LOL
+    async function fetchFlights() {
+      const statusEl = document.getElementById('status');
+      const url = `https://api.adsb.lol/v2/point/${currentLat}/${currentLon}/${currentRadius}`;
+
+      try {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const planes = data.ac || [];
+
+        const activeHexes = new Set();
+
+        planes.forEach(plane => {
+          if (!plane.lat || !plane.lon) return;
+          activeHexes.add(plane.hex);
+
+          const callsign = (plane.flight || plane.r || plane.hex).trim();
+          const alt = plane.alt_baro === "ground" ? "On Ground" : `${plane.alt_baro || '?'} ft`;
+          const speed = plane.gs ? `${Math.round(plane.gs)} kts` : 'N/A';
+          const heading = plane.track || 0;
+          const type = plane.t || 'Unknown';
+          const reg = plane.r || 'N/A';
+
+          // Rotate plane emoji (✈ points northeast ~45deg by default, so subtract 45)
+          const iconHtml = `<div class="plane-icon" style="transform: rotate(${heading - 45}deg);">✈</div>`;
+          const customIcon = L.divIcon({
+            html: iconHtml,
+            className: '',
+            iconSize: [24, 24],
+            iconAnchor: [12, 12]
+          });
+
+          const popupContent = `
+            <div class="popup-table">
+              <strong>${callsign}</strong> (${type})<br/>
+              Reg: ${reg} | Hex: ${plane.hex.toUpperCase()}<br/>
+              Altitude: <b>${alt}</b><br/>
+              Speed: <b>${speed}</b><br/>
+              Heading: ${Math.round(heading)}°
+            </div>
+          `;
+
+          if (aircraftMarkers[plane.hex]) {
+            aircraftMarkers[plane.hex].setLatLng([plane.lat, plane.lon]);
+            aircraftMarkers[plane.hex].setIcon(customIcon);
+            aircraftMarkers[plane.hex].setPopupContent(popupContent);
+          } else {
+            aircraftMarkers[plane.hex] = L.marker([plane.lat, plane.lon], { icon: customIcon })
+              .addTo(map)
+              .bindPopup(popupContent);
+          }
+        });
+
+        // Remove aircraft that have left the radius
+        Object.keys(aircraftMarkers).forEach(hex => {
+          if (!activeHexes.has(hex)) {
+            map.removeLayer(aircraftMarkers[hex]);
+            delete aircraftMarkers[hex];
+          }
+        });
+
+        statusEl.textContent = `Tracking ${activeHexes.size} aircraft • Updated ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = `Feed error (retrying...)`;
+      }
+    }
+
+    // 4. LOCATION CONTROLS
+    function updateLocation() {
+      currentLat = parseFloat(document.getElementById('lat').value);
+      currentLon = parseFloat(document.getElementById('lon').value);
+      currentRadius = parseInt(document.getElementById('radius').value) || 25;
+
+      localStorage.setItem('radar_lat', currentLat);
+      localStorage.setItem('radar_lon', currentLon);
+      localStorage.setItem('radar_rad', currentRadius);
+
+      homeMarker.setLatLng([currentLat, currentLon]);
+      rangeCircle.setLatLng([currentLat, currentLon]);
+      rangeCircle.setRadius(currentRadius * 1852);
+      map.setView([currentLat, currentLon], 10);
+
+      fetchFlights();
+    }
+
+    function useMyGPS() {
+      if (!navigator.geolocation) return alert("Geolocation not supported by your browser.");
+      navigator.geolocation.getCurrentPosition(pos => {
+        document.getElementById('lat').value = pos.coords.latitude.toFixed(4);
+        document.getElementById('lon').value = pos.coords.longitude.toFixed(4);
+        updateLocation();
+      }, () => alert("Unable to retrieve your location."));
+    }
+
+    // Start polling
+    fetchFlights();
+    setInterval(fetchFlights, REFRESH_MS);
+  </script>
+</body>
+</html>
