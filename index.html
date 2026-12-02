@@ -26,10 +26,16 @@
     button.secondary { background: #334155; border-color: #475569; }
     #status { font-size: 0.82rem; color: #94a3b8; }
     #map { flex: 1; width: 100%; min-height: 400px; background: #1e293b; }
+
+    /* Smooth glide animation for Leaflet markers */
+    .smooth-plane-marker {
+      transition: transform 0.95s linear;
+    }
     .plane-icon {
       font-size: 22px; line-height: 22px; text-align: center;
       text-shadow: 0 0 4px #000, 0 0 2px #000;
     }
+
     .leaflet-popup-content-wrapper { background: #1e293b; color: #f8fafc; border-radius: 10px; border: 1px solid #334155; min-width: 250px; }
     .leaflet-popup-tip { background: #1e293b; }
     .popup-card { font-size: 0.84rem; line-height: 1.45; }
@@ -72,8 +78,9 @@
 
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const API_POLL_MS = 10000;      // Query live API every 10s (avoids rate-limit bans)
-    const MOTION_TICK_MS = 5000;    // Update plane positions & trails every 5s
+    const API_POLL_MS = 10000;      // Sync real ADS-B radar every 10s
+    const MOTION_TICK_MS = 1000;    // Smooth 1s dead-reckoning glide
+    const TRAIL_TICK_MS = 5000;     // Record trail point every 5s
     const MAX_TRAIL_POINTS = 60;
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
@@ -120,12 +127,10 @@
     let aircraftDataMap = {};
     let detailsCache = {};
     let selectedHex = null;
-    let lastApiSyncTime = Date.now();
 
     const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
     const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
 
-    // Multi-feed waterfall with cooldowns so one rate-limited endpoint never breaks the radar
     const feeds = [
       {
         name: 'airplanes.live',
@@ -157,7 +162,7 @@
           clearTimeout(timer);
 
           if (!res.ok) {
-            feed.cooldownUntil = now + 30000; // Cool down for 30s on HTTP error/429
+            feed.cooldownUntil = now + 30000;
             lastError = `${feed.name}: HTTP ${res.status}`;
             continue;
           }
@@ -166,11 +171,28 @@
             return { data, source: feed.name };
           }
         } catch (err) {
-          feed.cooldownUntil = now + 20000; // Cool down for 20s on network/CORS block
+          feed.cooldownUntil = now + 20000;
           lastError = `${feed.name}: ${err.message}`;
         }
       }
       throw new Error(lastError);
+    }
+
+    function getExtrapolatedCoords(plane, nowMs) {
+      if (!plane.lat || !plane.lon) return null;
+      const speedKts = Number(plane.gs) || 0;
+      if (speedKts <= 5 || plane.alt_baro === "ground") {
+        return [plane.lat, plane.lon];
+      }
+
+      const elapsedSec = Math.max(0, Math.min(20, (nowMs - (plane._syncTime || nowMs)) / 1000));
+      const distNm = speedKts * (elapsedSec / 3600);
+      const radTrack = ((Number(plane.track) || 0) * Math.PI) / 180;
+
+      const dLat = (distNm / 60) * Math.cos(radTrack);
+      const dLon = (distNm / (60 * Math.cos((plane.lat * Math.PI) / 180))) * Math.sin(radTrack);
+
+      return [plane.lat + dLat, plane.lon + dLon];
     }
 
     function buildPopupHtml(plane, extra = null) {
@@ -270,45 +292,25 @@
       if (aircraftMarkers[hex]) aircraftMarkers[hex].setPopupContent(buildPopupHtml(aircraftDataMap[hex], info));
     }
 
-    function renderAircraft(plane, lat, lon, recordTrail) {
-      if (!aircraftHistory[plane.hex]) aircraftHistory[plane.hex] = [];
-      const history = aircraftHistory[plane.hex];
-
-      if (recordTrail) {
-        const last = history[history.length - 1];
-        if (!last || Math.abs(last[0] - lat) > 0.00005 || Math.abs(last[1] - lon) > 0.00005) {
-          history.push([lat, lon]);
-          if (history.length > MAX_TRAIL_POINTS) history.shift();
-        }
-      }
-
-      const displayPath = recordTrail ? history : [...history, [lat, lon]];
+    function updateMarkerVisual(plane, lat, lon) {
       const isSelected = selectedHex === plane.hex;
-
-      if (aircraftTrails[plane.hex]) {
-        aircraftTrails[plane.hex].setLatLngs(displayPath);
-        aircraftTrails[plane.hex].setStyle(isSelected ? selectedTrailStyle : defaultTrailStyle);
-      } else {
-        aircraftTrails[plane.hex] = L.polyline(displayPath, isSelected ? selectedTrailStyle : defaultTrailStyle).addTo(map);
-      }
-
       const heading = plane.track || 0;
-      const callsign = (plane.flight || '').trim();
-      const cachedDetails = detailsCache[`${plane.hex}_${callsign}`] || null;
       const iconColor = isSelected ? '#f59e0b' : '#38bdf8';
 
       const customIcon = L.divIcon({
         html: `<div class="plane-icon" style="color:${iconColor}; transform:rotate(${heading - 45}deg);">✈</div>`,
-        className: '', iconSize: [24, 24], iconAnchor: [12, 12]
+        className: 'smooth-plane-marker',
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
       });
 
       if (aircraftMarkers[plane.hex]) {
         aircraftMarkers[plane.hex].setLatLng([lat, lon]);
         aircraftMarkers[plane.hex].setIcon(customIcon);
-        if (aircraftMarkers[plane.hex].isPopupOpen()) {
-          aircraftMarkers[plane.hex].setPopupContent(buildPopupHtml(plane, cachedDetails));
-        }
       } else {
+        const callsign = (plane.flight || '').trim();
+        const cachedDetails = detailsCache[`${plane.hex}_${callsign}`] || null;
+
         const marker = L.marker([lat, lon], { icon: customIcon })
           .addTo(map)
           .bindPopup(buildPopupHtml(plane, cachedDetails));
@@ -329,6 +331,16 @@
 
         aircraftMarkers[plane.hex] = marker;
       }
+
+      // Keep the tip of the trail attached to the moving aircraft
+      const history = aircraftHistory[plane.hex] || [];
+      const livePath = history.length > 0 ? [...history, [lat, lon]] : [[lat, lon]];
+      if (aircraftTrails[plane.hex]) {
+        aircraftTrails[plane.hex].setLatLngs(livePath);
+        aircraftTrails[plane.hex].setStyle(isSelected ? selectedTrailStyle : defaultTrailStyle);
+      } else {
+        aircraftTrails[plane.hex] = L.polyline(livePath, isSelected ? selectedTrailStyle : defaultTrailStyle).addTo(map);
+      }
     }
 
     async function fetchFlights() {
@@ -337,14 +349,27 @@
         const { data, source } = await getRadarData();
         const planes = data.ac || [];
         const activeHexes = new Set();
-        lastApiSyncTime = Date.now();
+        const syncTime = Date.now();
 
         planes.forEach(plane => {
           if (!plane.lat || !plane.lon) return;
           activeHexes.add(plane.hex);
-          plane._syncTime = lastApiSyncTime;
+
+          // Blend smoothly from current visual position to avoid sudden backwards snap
+          plane._syncTime = syncTime;
           aircraftDataMap[plane.hex] = plane;
-          renderAircraft(plane, plane.lat, plane.lon, true);
+
+          if (!aircraftHistory[plane.hex]) {
+            aircraftHistory[plane.hex] = [[plane.lat, plane.lon]];
+          }
+
+          updateMarkerVisual(plane, plane.lat, plane.lon);
+
+          if (aircraftMarkers[plane.hex]?.isPopupOpen()) {
+            const callsign = (plane.flight || '').trim();
+            const cachedDetails = detailsCache[`${plane.hex}_${callsign}`] || null;
+            aircraftMarkers[plane.hex].setPopupContent(buildPopupHtml(plane, cachedDetails));
+          }
         });
 
         Object.keys(aircraftMarkers).forEach(hex => {
@@ -364,20 +389,28 @@
       }
     }
 
-    // 5-second dead-reckoning interpolation between 10-second live API polls
-    function extrapolatePositions() {
+    // 1-second smooth motion loop
+    function animateMotion() {
       const now = Date.now();
       Object.values(aircraftDataMap).forEach(plane => {
-        if (!plane.lat || !plane.lon || !plane.gs || plane.alt_baro === "ground") return;
-        const dtHours = (now - (plane._syncTime || now)) / 3600000;
-        if (dtHours <= 0 || dtHours > 0.01) return;
+        const coords = getExtrapolatedCoords(plane, now);
+        if (coords) updateMarkerVisual(plane, coords[0], coords[1]);
+      });
+    }
 
-        const distNm = plane.gs * dtHours;
-        const radTrack = ((plane.track || 0) * Math.PI) / 180;
-        const dLat = (distNm / 60) * Math.cos(radTrack);
-        const dLon = (distNm / (60 * Math.cos((plane.lat * Math.PI) / 180))) * Math.sin(radTrack);
-
-        renderAircraft(plane, plane.lat + dLat, plane.lon + dLon, false);
+    // 5-second trail waypoint recorder
+    function recordTrailWaypoints() {
+      const now = Date.now();
+      Object.values(aircraftDataMap).forEach(plane => {
+        const coords = getExtrapolatedCoords(plane, now);
+        if (!coords) return;
+        if (!aircraftHistory[plane.hex]) aircraftHistory[plane.hex] = [];
+        const history = aircraftHistory[plane.hex];
+        const last = history[history.length - 1];
+        if (!last || Math.abs(last[0] - coords[0]) > 0.00005 || Math.abs(last[1] - coords[1]) > 0.00005) {
+          history.push(coords);
+          if (history.length > MAX_TRAIL_POINTS) history.shift();
+        }
       });
     }
 
@@ -412,7 +445,8 @@
 
     fetchFlights();
     setInterval(fetchFlights, API_POLL_MS);
-    setInterval(extrapolatePositions, MOTION_TICK_MS);
+    setInterval(animateMotion, MOTION_TICK_MS);
+    setInterval(recordTrailWaypoints, TRAIL_TICK_MS);
   </script>
 </body>
 </html>
