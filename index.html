@@ -94,7 +94,7 @@
     // 1. SET YOUR DEFAULT HOME COORDINATES HERE
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const REFRESH_MS = 10000; // 10 seconds (respects adsb.fi rate limits)
+    const REFRESH_MS = 10000; // 10 seconds
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
     let currentLon = parseFloat(localStorage.getItem('radar_lon')) || DEFAULT_LON;
@@ -107,7 +107,7 @@
     // 2. INITIALIZE MAP (Dark Theme)
     const map = L.map('map').setView([currentLat, currentLon], 10);
     L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      attribution: '&copy; OpenStreetMap &copy; CARTO | Data: <a href="https://adsb.fi" target="_blank" style="color:#38bdf8;">adsb.fi</a>',
+      attribution: '&copy; OpenStreetMap &copy; CARTO | ADS-B Data',
       maxZoom: 18
     }).addTo(map);
 
@@ -124,15 +124,30 @@
 
     let aircraftMarkers = {};
 
-    // 3. FETCH LIVE FLIGHTS FROM ADSB.FI (NO API KEY REQUIRED)
+    // 3. FETCH WITH DIRECT CORS API + PROXY FALLBACK
+    async function getRadarData() {
+      // Primary: airplanes.live (supports browser CORS directly, no API key)
+      const primaryUrl = `https://api.airplanes.live/v2/point/${currentLat}/${currentLon}/${currentRadius}`;
+      try {
+        const res = await fetch(primaryUrl);
+        if (res.ok) return await res.json();
+      } catch (e) {
+        console.warn("Primary feed failed, trying fallback...", e);
+      }
+
+      // Fallback: adsb.fi routed through allorigins CORS proxy
+      const targetUrl = encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`);
+      const fallbackUrl = `https://api.allorigins.win/raw?url=${targetUrl}`;
+      const resFallback = await fetch(fallbackUrl);
+      if (!resFallback.ok) throw new Error(`HTTP ${resFallback.status}`);
+      return await resFallback.json();
+    }
+
     async function fetchFlights() {
       const statusEl = document.getElementById('status');
-      const url = `https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`;
 
       try {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        const data = await getRadarData();
         const planes = data.ac || [];
 
         const activeHexes = new Set();
