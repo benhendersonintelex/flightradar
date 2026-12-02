@@ -27,7 +27,6 @@
     #status { font-size: 0.82rem; color: #94a3b8; }
     #map { flex: 1; width: 100%; min-height: 400px; background: #1e293b; }
 
-    /* Smooth glide animation for Leaflet markers */
     .smooth-plane-marker {
       transition: transform 0.95s linear;
     }
@@ -78,9 +77,9 @@
 
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const API_POLL_MS = 10000;      // Sync real ADS-B radar every 10s
+    const API_POLL_MS = 12000;      // Query live API every 12s
     const MOTION_TICK_MS = 1000;    // Smooth 1s dead-reckoning glide
-    const TRAIL_TICK_MS = 5000;     // Record trail point every 5s
+    const TRAIL_TICK_MS = 5000;     // Record trail waypoint every 5s
     const MAX_TRAIL_POINTS = 60;
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
@@ -131,21 +130,67 @@
     const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
     const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
 
+    // Calculate bounding box around center for OpenSky fallback
+    function getBoundingBox(lat, lon, radiusNm) {
+      const dLat = radiusNm / 60;
+      const dLon = radiusNm / (60 * Math.cos((lat * Math.PI) / 180));
+      return {
+        lamin: (lat - dLat).toFixed(4),
+        lamax: (lat + dLat).toFixed(4),
+        lomin: (lon - dLon).toFixed(4),
+        lomax: (lon + dLon).toFixed(4)
+      };
+    }
+
+    // Feed 1 & 2: adsb.fi via keyless CORS proxies | Feed 3: OpenSky Network (direct browser CORS)
     const feeds = [
       {
-        name: 'airplanes.live',
+        name: 'adsb.fi (codetabs)',
         cooldownUntil: 0,
-        buildUrl: (lat, lon, rad) => `https://api.airplanes.live/v2/point/${lat}/${lon}/${rad}`
+        fetchPlanes: async (lat, lon, rad, signal) => {
+          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
+          const res = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!Array.isArray(data.ac)) throw new Error('Invalid payload');
+          return data.ac;
+        }
       },
       {
-        name: 'adsb.fi (proxy)',
+        name: 'OpenSky Network',
         cooldownUntil: 0,
-        buildUrl: (lat, lon, rad) => `https://corsproxy.io/?url=${encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`)}`
+        fetchPlanes: async (lat, lon, rad, signal) => {
+          const box = getBoundingBox(lat, lon, rad);
+          const url = `https://opensky-network.org/api/states/all?lamin=${box.lamin}&lomin=${box.lomin}&lamax=${box.lamax}&lomax=${box.lomax}`;
+          const res = await fetch(url, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!Array.isArray(data.states)) return [];
+          // Normalize OpenSky state vectors into standard ADS-B object format
+          return data.states.map(s => ({
+            hex: s[0],
+            flight: (s[1] || '').trim(),
+            lon: s[5],
+            lat: s[6],
+            alt_baro: s[8] ? 'ground' : (s[7] ? Math.round(s[7] * 3.28084) : '?'),
+            gs: s[9] ? s[9] * 1.94384 : 0, // m/s to knots
+            track: s[10] || 0,
+            squawk: s[14] || 'N/A'
+          })).filter(p => p.lat && p.lon);
+        }
       },
       {
-        name: 'theairtraffic',
+        name: 'adsb.fi (allorigins)',
         cooldownUntil: 0,
-        buildUrl: (lat, lon, rad) => `https://api.theairtraffic.com/v2/point/${lat}/${lon}/${rad}`
+        fetchPlanes: async (lat, lon, rad, signal) => {
+          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
+          const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(target)}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const wrapper = await res.json();
+          const data = JSON.parse(wrapper.contents);
+          if (!Array.isArray(data.ac)) throw new Error('Invalid payload');
+          return data.ac;
+        }
       }
     ];
 
@@ -157,21 +202,12 @@
         if (now < feed.cooldownUntil) continue;
         try {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 6000);
-          const res = await fetch(feed.buildUrl(currentLat, currentLon, currentRadius), { signal: controller.signal });
+          const timer = setTimeout(() => controller.abort(), 8000);
+          const planes = await feed.fetchPlanes(currentLat, currentLon, currentRadius, controller.signal);
           clearTimeout(timer);
-
-          if (!res.ok) {
-            feed.cooldownUntil = now + 30000;
-            lastError = `${feed.name}: HTTP ${res.status}`;
-            continue;
-          }
-          const data = await res.json();
-          if (data && Array.isArray(data.ac)) {
-            return { data, source: feed.name };
-          }
+          return { planes, source: feed.name };
         } catch (err) {
-          feed.cooldownUntil = now + 20000;
+          feed.cooldownUntil = now + 25000;
           lastError = `${feed.name}: ${err.message}`;
         }
       }
@@ -185,7 +221,7 @@
         return [plane.lat, plane.lon];
       }
 
-      const elapsedSec = Math.max(0, Math.min(20, (nowMs - (plane._syncTime || nowMs)) / 1000));
+      const elapsedSec = Math.max(0, Math.min(25, (nowMs - (plane._syncTime || nowMs)) / 1000));
       const distNm = speedKts * (elapsedSec / 3600);
       const radTrack = ((Number(plane.track) || 0) * Math.PI) / 180;
 
@@ -332,7 +368,6 @@
         aircraftMarkers[plane.hex] = marker;
       }
 
-      // Keep the tip of the trail attached to the moving aircraft
       const history = aircraftHistory[plane.hex] || [];
       const livePath = history.length > 0 ? [...history, [lat, lon]] : [[lat, lon]];
       if (aircraftTrails[plane.hex]) {
@@ -346,16 +381,13 @@
     async function fetchFlights() {
       const statusEl = document.getElementById('status');
       try {
-        const { data, source } = await getRadarData();
-        const planes = data.ac || [];
+        const { planes, source } = await getRadarData();
         const activeHexes = new Set();
         const syncTime = Date.now();
 
         planes.forEach(plane => {
           if (!plane.lat || !plane.lon) return;
           activeHexes.add(plane.hex);
-
-          // Blend smoothly from current visual position to avoid sudden backwards snap
           plane._syncTime = syncTime;
           aircraftDataMap[plane.hex] = plane;
 
@@ -389,7 +421,6 @@
       }
     }
 
-    // 1-second smooth motion loop
     function animateMotion() {
       const now = Date.now();
       Object.values(aircraftDataMap).forEach(plane => {
@@ -398,7 +429,6 @@
       });
     }
 
-    // 5-second trail waypoint recorder
     function recordTrailWaypoints() {
       const now = Date.now();
       Object.values(aircraftDataMap).forEach(plane => {
