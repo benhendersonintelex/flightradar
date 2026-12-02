@@ -85,7 +85,7 @@
   <script>
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const API_POLL_MS = 10000;      // Poll live radar every 10s
+    const API_POLL_MS = 15000;      // Poll every 15s to prevent rate-limit blocks
     const MAX_TRAIL_POINTS = 60;
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
@@ -136,7 +136,8 @@
       radius: currentRadius * 1852, color: '#38bdf8', weight: 1, fillOpacity: 0.05
     }).addTo(map);
 
-    // Move radius circle live while dragging the red dot
+    let dragDebounceTimer = null;
+
     homeMarker.on('drag', function (e) {
       const pos = e.target.getLatLng();
       rangeCircle.setLatLng(pos);
@@ -144,7 +145,6 @@
       document.getElementById('lon').value = pos.lng.toFixed(4);
     });
 
-    // Fetch flights when red dot is dropped
     homeMarker.on('dragend', function (e) {
       const pos = e.target.getLatLng();
       currentLat = parseFloat(pos.lat.toFixed(4));
@@ -157,7 +157,11 @@
       localStorage.setItem('radar_lon', currentLon);
 
       clearTrails();
-      fetchFlights();
+      document.getElementById('status').textContent = 'Updating radar center...';
+
+      // Debounce 1.2s so dragging multiple times doesn't trigger rate limits
+      clearTimeout(dragDebounceTimer);
+      dragDebounceTimer = setTimeout(() => fetchFlights(), 1200);
     });
 
     let aircraftMarkers = {};
@@ -166,23 +170,77 @@
     let aircraftDataMap = {};
     let detailsCache = {};
     let selectedHex = null;
+    let isFetching = false;
 
     const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
     const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
 
-    async function getRadarData() {
-      const primaryUrl = `https://api.airplanes.live/v2/point/${currentLat}/${currentLon}/${currentRadius}`;
-      try {
-        const res = await fetch(primaryUrl);
-        if (res.ok) return await res.json();
-      } catch (e) {
-        console.warn("Primary feed rate-limited/unavailable, using fallback...");
+    // Multi-route feed list: bypasses github.io Origin 403 blocks via server-side CORS relays
+    const feedSources = [
+      {
+        name: 'adsb.fi (codetabs)',
+        cooldownUntil: 0,
+        fetchJson: async (lat, lon, rad, signal) => {
+          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
+          const res = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        }
+      },
+      {
+        name: 'airplanes.live (codetabs)',
+        cooldownUntil: 0,
+        fetchJson: async (lat, lon, rad, signal) => {
+          const target = `https://api.airplanes.live/v2/point/${lat}/${lon}/${rad}`;
+          const res = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        }
+      },
+      {
+        name: 'adsb.fi (allorigins)',
+        cooldownUntil: 0,
+        fetchJson: async (lat, lon, rad, signal) => {
+          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
+          const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(target)}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const wrapper = await res.json();
+          return JSON.parse(wrapper.contents);
+        }
+      },
+      {
+        name: 'airplanes.live (direct)',
+        cooldownUntil: 0,
+        fetchJson: async (lat, lon, rad, signal) => {
+          const res = await fetch(`https://api.airplanes.live/v2/point/${lat}/${lon}/${rad}`, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        }
       }
+    ];
 
-      const targetUrl = encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`);
-      const resFallback = await fetch(`https://api.allorigins.win/raw?url=${targetUrl}`);
-      if (!resFallback.ok) throw new Error(`HTTP ${resFallback.status}`);
-      return await resFallback.json();
+    async function getRadarData() {
+      const now = Date.now();
+      let lastErr = 'All feeds cooling down';
+
+      for (const feed of feedSources) {
+        if (now < feed.cooldownUntil) continue;
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 8000);
+          const data = await feed.fetchJson(currentLat, currentLon, currentRadius, controller.signal);
+          clearTimeout(timeoutId);
+
+          if (data && Array.isArray(data.ac)) {
+            return { data, source: feed.name };
+          }
+          throw new Error('Empty payload');
+        } catch (err) {
+          feed.cooldownUntil = now + 30000;
+          lastErr = `${feed.name}: ${err.message}`;
+        }
+      }
+      throw new Error(lastErr);
     }
 
     function buildPopupHtml(plane, extra = null) {
@@ -287,7 +345,7 @@
       const heading = plane.track || 0;
       const iconColor = isSelected ? '#f59e0b' : '#38bdf8';
 
-      // Record discrete coordinate update in trail history
+      // Static update: only append to trail when new coordinates arrive
       if (!aircraftHistory[plane.hex]) aircraftHistory[plane.hex] = [];
       const history = aircraftHistory[plane.hex];
       const last = history[history.length - 1];
@@ -345,9 +403,12 @@
     }
 
     async function fetchFlights() {
+      if (isFetching) return;
+      isFetching = true;
       const statusEl = document.getElementById('status');
+
       try {
-        const data = await getRadarData();
+        const { data, source } = await getRadarData();
         const planes = data.ac || [];
         const activeHexes = new Set();
 
@@ -369,9 +430,11 @@
           }
         });
 
-        statusEl.textContent = `Tracking ${activeHexes.size} aircraft • Updated ${new Date().toLocaleTimeString()}`;
+        statusEl.textContent = `Tracking ${activeHexes.size} aircraft (${source}) • ${new Date().toLocaleTimeString()}`;
       } catch (err) {
-        statusEl.textContent = `Feed cooling down (${err.message}) — retrying...`;
+        statusEl.textContent = `Retrying feed (${err.message})...`;
+      } finally {
+        isFetching = false;
       }
     }
 
