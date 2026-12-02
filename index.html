@@ -49,4 +49,303 @@
     <div class="title">✈️ Local Sky Radar</div>
     <div class="controls">
       <label>Lat: <input type="number" id="lat" step="0.0001" /></label>
-      <label>Lon: <input type="number" id="lon" step="0.
+      <label>Lon: <input type="number" id="lon" step="0.0001" /></label>
+      <label>Radius (nm): <input type="number" id="radius" value="25" min="5" max="250" style="width:60px;" /></label>
+      <button onclick="updateLocation()">Set</button>
+      <button class="secondary" onclick="useMyGPS()">📍 GPS</button>
+      <select id="mapStyle" onchange="changeMapStyle()">
+        <option value="esriDark">Dark Map</option>
+        <option value="osm">Street Map</option>
+        <option value="satellite">Satellite</option>
+      </select>
+    </div>
+    <div id="status">Initializing...</div>
+  </header>
+
+  <div id="map"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script>
+    window.onerror = function(msg) {
+      document.getElementById('status').textContent = 'Error: ' + msg;
+    };
+
+    const DEFAULT_LAT = 51.2833;
+    const DEFAULT_LON = -0.8414;
+    const REFRESH_MS = 5000;
+    const MAX_TRAIL_POINTS = 60;
+
+    let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
+    let currentLon = parseFloat(localStorage.getItem('radar_lon')) || DEFAULT_LON;
+    let currentRadius = parseInt(localStorage.getItem('radar_rad')) || 25;
+
+    document.getElementById('lat').value = currentLat;
+    document.getElementById('lon').value = currentLon;
+    document.getElementById('radius').value = currentRadius;
+
+    const tileLayers = {
+      esriDark: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+        attribution: 'Tiles &copy; Esri', maxZoom: 16
+      }),
+      osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap', maxZoom: 19
+      }),
+      satellite: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        attribution: 'Tiles &copy; Esri', maxZoom: 18
+      })
+    };
+
+    const map = L.map('map', { center: [currentLat, currentLon], zoom: 10, layers: [tileLayers.esriDark] });
+    let activeTileLayer = tileLayers.esriDark;
+
+    function changeMapStyle() {
+      const choice = document.getElementById('mapStyle').value;
+      map.removeLayer(activeTileLayer);
+      activeTileLayer = tileLayers[choice];
+      activeTileLayer.addTo(map);
+    }
+
+    let homeMarker = L.circleMarker([currentLat, currentLon], {
+      radius: 6, color: '#ef4444', fillColor: '#ef4444', fillOpacity: 1
+    }).addTo(map).bindPopup("Your Radar Center");
+
+    let rangeCircle = L.circle([currentLat, currentLon], {
+      radius: currentRadius * 1852, color: '#38bdf8', weight: 1, fillOpacity: 0.05
+    }).addTo(map);
+
+    let aircraftMarkers = {};
+    let aircraftTrails = {};
+    let aircraftHistory = {};
+    let aircraftDataMap = {};
+    let detailsCache = {};
+    let selectedHex = null;
+
+    const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
+    const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
+
+    function buildPopupHtml(plane, extra = null) {
+      const callsign = (plane.flight || plane.r || plane.hex).trim();
+      const alt = plane.alt_baro === "ground" ? "On Ground" : `${plane.alt_baro || '?'} ft`;
+      const speed = plane.gs ? `${Math.round(plane.gs)} kts` : 'N/A';
+      const heading = plane.track || 0;
+      const type = extra?.aircraftType || plane.t || 'Unknown Type';
+      const reg = plane.r || extra?.reg || 'N/A';
+      const airline = extra?.airline || '';
+
+      const photoSection = extra?.photoUrl
+        ? `<img class="popup-photo" src="${extra.photoUrl}" alt="${callsign}" /><div class="photo-credit">Photo: ${extra.photographer || 'Planespotters.net'}</div>`
+        : '';
+
+      const routeSection = extra
+        ? `<div class="route-box">
+             <div class="route-label">From</div><div class="route-val">${extra.origin}</div>
+             <div class="route-label">To</div><div class="route-val" style="margin-bottom:0;">${extra.destination}</div>
+           </div>`
+        : `<div class="route-box"><div class="route-label">Loading route & aircraft details...</div></div>`;
+
+      return `
+        <div class="popup-card">
+          <div class="popup-header">
+            <div><strong>${callsign}</strong>${airline ? `<div class="popup-airline">${airline}</div>` : ''}</div>
+            <span style="font-size:0.78rem; color:#cbd5e1;">${type}</span>
+          </div>
+          ${photoSection}
+          ${routeSection}
+          <div class="telemetry-grid">
+            <div>Reg: <b>${reg}</b></div><div>Hex: <b>${plane.hex.toUpperCase()}</b></div>
+            <div>Alt: <b>${alt}</b></div><div>Speed: <b>${speed}</b></div>
+            <div>Heading: <b>${Math.round(heading)}°</b></div><div>Squawk: <b>${plane.squawk || 'N/A'}</b></div>
+          </div>
+        </div>`;
+    }
+
+    async function loadFlightDetails(hex) {
+      const plane = aircraftDataMap[hex];
+      const marker = aircraftMarkers[hex];
+      if (!plane || !marker) return;
+
+      const callsign = (plane.flight || '').trim();
+      const cacheKey = `${hex}_${callsign}`;
+      if (detailsCache[cacheKey]) {
+        marker.setPopupContent(buildPopupHtml(plane, detailsCache[cacheKey]));
+        return;
+      }
+
+      const info = {
+        origin: 'Not broadcast / Private flight',
+        destination: 'Not broadcast / Private flight',
+        airline: '', aircraftType: plane.t || '', reg: plane.r || '',
+        photoUrl: null, photographer: ''
+      };
+
+      try {
+        const q = callsign
+          ? `https://api.adsbdb.com/v0/aircraft/${hex}?callsign=${encodeURIComponent(callsign)}`
+          : `https://api.adsbdb.com/v0/aircraft/${hex}`;
+        const res = await fetch(q);
+        if (res.ok) {
+          const json = await res.json();
+          const ac = json.response?.aircraft;
+          const route = json.response?.flightroute;
+          if (ac) {
+            info.aircraftType = ac.type ? `${ac.manufacturer || ''} ${ac.type}`.trim() : info.aircraftType;
+            info.reg = ac.registration || info.reg;
+            if (ac.url_photo) { info.photoUrl = ac.url_photo; info.photographer = 'Airport-Data'; }
+          }
+          if (route?.airline?.name) info.airline = route.airline.name;
+          if (route?.origin) {
+            const o = route.origin;
+            info.origin = `${o.municipality || o.name}, ${o.country_name || o.country_iso_name} (${o.iata_code || o.icao_code})`;
+          }
+          if (route?.destination) {
+            const d = route.destination;
+            info.destination = `${d.municipality || d.name}, ${d.country_name || d.country_iso_name} (${d.iata_code || d.icao_code})`;
+          }
+        }
+      } catch (e) {}
+
+      try {
+        const photoRes = await fetch(`https://api.planespotters.net/pub/photos/hex/${hex}`);
+        if (photoRes.ok) {
+          const photoJson = await photoRes.json();
+          if (photoJson.photos?.length > 0) {
+            const p = photoJson.photos[0];
+            info.photoUrl = p.thumbnail_large?.src || p.thumbnail?.src || info.photoUrl;
+            info.photographer = p.photographer || 'Planespotters.net';
+          }
+        }
+      } catch (e) {}
+
+      detailsCache[cacheKey] = info;
+      if (aircraftMarkers[hex]) aircraftMarkers[hex].setPopupContent(buildPopupHtml(aircraftDataMap[hex], info));
+    }
+
+    async function getRadarData() {
+      try {
+        const res = await fetch(`https://api.airplanes.live/v2/point/${currentLat}/${currentLon}/${currentRadius}`);
+        if (res.ok) return await res.json();
+      } catch (e) {}
+      const target = encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`);
+      const resFallback = await fetch(`https://api.allorigins.win/raw?url=${target}`);
+      if (!resFallback.ok) throw new Error(`HTTP ${resFallback.status}`);
+      return await resFallback.json();
+    }
+
+    async function fetchFlights() {
+      const statusEl = document.getElementById('status');
+      try {
+        const data = await getRadarData();
+        const planes = data.ac || [];
+        const activeHexes = new Set();
+
+        planes.forEach(plane => {
+          if (!plane.lat || !plane.lon) return;
+          activeHexes.add(plane.hex);
+          aircraftDataMap[plane.hex] = plane;
+
+          if (!aircraftHistory[plane.hex]) aircraftHistory[plane.hex] = [];
+          const history = aircraftHistory[plane.hex];
+          const last = history[history.length - 1];
+          if (!last || last[0] !== plane.lat || last[1] !== plane.lon) {
+            history.push([plane.lat, plane.lon]);
+            if (history.length > MAX_TRAIL_POINTS) history.shift();
+          }
+
+          const isSelected = selectedHex === plane.hex;
+          if (aircraftTrails[plane.hex]) {
+            aircraftTrails[plane.hex].setLatLngs(history);
+            aircraftTrails[plane.hex].setStyle(isSelected ? selectedTrailStyle : defaultTrailStyle);
+          } else {
+            aircraftTrails[plane.hex] = L.polyline(history, isSelected ? selectedTrailStyle : defaultTrailStyle).addTo(map);
+          }
+
+          const heading = plane.track || 0;
+          const callsign = (plane.flight || '').trim();
+          const cachedDetails = detailsCache[`${plane.hex}_${callsign}`] || null;
+          const iconColor = isSelected ? '#f59e0b' : '#38bdf8';
+
+          const customIcon = L.divIcon({
+            html: `<div class="plane-icon" style="color:${iconColor}; transform:rotate(${heading - 45}deg);">✈</div>`,
+            className: '', iconSize: [24, 24], iconAnchor: [12, 12]
+          });
+
+          if (aircraftMarkers[plane.hex]) {
+            aircraftMarkers[plane.hex].setLatLng([plane.lat, plane.lon]);
+            aircraftMarkers[plane.hex].setIcon(customIcon);
+            if (aircraftMarkers[plane.hex].isPopupOpen()) {
+              aircraftMarkers[plane.hex].setPopupContent(buildPopupHtml(plane, cachedDetails));
+            }
+          } else {
+            const marker = L.marker([plane.lat, plane.lon], { icon: customIcon })
+              .addTo(map)
+              .bindPopup(buildPopupHtml(plane, cachedDetails));
+
+            marker.on('popupopen', () => {
+              selectedHex = plane.hex;
+              if (aircraftTrails[plane.hex]) {
+                aircraftTrails[plane.hex].setStyle(selectedTrailStyle);
+                aircraftTrails[plane.hex].bringToFront();
+              }
+              loadFlightDetails(plane.hex);
+            });
+
+            marker.on('popupclose', () => {
+              if (selectedHex === plane.hex) selectedHex = null;
+              if (aircraftTrails[plane.hex]) aircraftTrails[plane.hex].setStyle(defaultTrailStyle);
+            });
+
+            aircraftMarkers[plane.hex] = marker;
+          }
+        });
+
+        Object.keys(aircraftMarkers).forEach(hex => {
+          if (!activeHexes.has(hex)) {
+            map.removeLayer(aircraftMarkers[hex]);
+            delete aircraftMarkers[hex];
+            delete aircraftDataMap[hex];
+            if (aircraftTrails[hex]) { map.removeLayer(aircraftTrails[hex]); delete aircraftTrails[hex]; }
+            delete aircraftHistory[hex];
+            if (selectedHex === hex) selectedHex = null;
+          }
+        });
+
+        statusEl.textContent = `Tracking ${activeHexes.size} aircraft • ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        statusEl.textContent = `Feed error (${err.message}) — retrying...`;
+      }
+    }
+
+    function updateLocation() {
+      currentLat = parseFloat(document.getElementById('lat').value);
+      currentLon = parseFloat(document.getElementById('lon').value);
+      currentRadius = parseInt(document.getElementById('radius').value) || 25;
+
+      localStorage.setItem('radar_lat', currentLat);
+      localStorage.setItem('radar_lon', currentLon);
+      localStorage.setItem('radar_rad', currentRadius);
+
+      homeMarker.setLatLng([currentLat, currentLon]);
+      rangeCircle.setLatLng([currentLat, currentLon]);
+      rangeCircle.setRadius(currentRadius * 1852);
+      map.setView([currentLat, currentLon], 10);
+
+      Object.keys(aircraftTrails).forEach(hex => map.removeLayer(aircraftTrails[hex]));
+      aircraftTrails = {};
+      aircraftHistory = {};
+      fetchFlights();
+    }
+
+    function useMyGPS() {
+      if (!navigator.geolocation) return alert("Geolocation not supported.");
+      navigator.geolocation.getCurrentPosition(pos => {
+        document.getElementById('lat').value = pos.coords.latitude.toFixed(4);
+        document.getElementById('lon').value = pos.coords.longitude.toFixed(4);
+        updateLocation();
+      }, () => alert("Unable to retrieve your location."));
+    }
+
+    fetchFlights();
+    setInterval(fetchFlights, REFRESH_MS);
+  </script>
+</body>
+</html>
