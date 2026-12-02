@@ -32,7 +32,6 @@
       text-shadow: 0 0 4px #000, 0 0 2px #000;
     }
 
-    /* Draggable Red Radar Center Pin */
     .home-pin {
       width: 16px;
       height: 16px;
@@ -70,6 +69,7 @@
       <label>Radius (nm): <input type="number" id="radius" value="25" min="5" max="250" style="width:60px;" /></label>
       <button onclick="updateLocation()">Set</button>
       <button class="secondary" onclick="useMyGPS()">📍 GPS</button>
+      <button class="secondary" onclick="fetchFlights()">↻ Refresh</button>
       <select id="mapStyle" onchange="changeMapStyle()">
         <option value="esriDark">Dark Map</option>
         <option value="osm">Street Map</option>
@@ -85,7 +85,7 @@
   <script>
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const API_POLL_MS = 15000;      // Poll every 15s to prevent rate-limit blocks
+    const API_POLL_MS = 15000;
     const MAX_TRAIL_POINTS = 60;
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
@@ -118,7 +118,6 @@
       activeTileLayer.addTo(map);
     }
 
-    // Draggable Red Dot Marker for Radar Center
     const homeIcon = L.divIcon({
       html: '<div class="home-pin"></div>',
       className: '',
@@ -159,9 +158,8 @@
       clearTrails();
       document.getElementById('status').textContent = 'Updating radar center...';
 
-      // Debounce 1.2s so dragging multiple times doesn't trigger rate limits
       clearTimeout(dragDebounceTimer);
-      dragDebounceTimer = setTimeout(() => fetchFlights(), 1200);
+      dragDebounceTimer = setTimeout(() => fetchFlights(), 1000);
     });
 
     let aircraftMarkers = {};
@@ -175,10 +173,10 @@
     const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
     const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
 
-    // Multi-route feed list: bypasses github.io Origin 403 blocks via server-side CORS relays
+    // Proxy-relayed feeds only (never triggers github.io Origin CORS blocks)
     const feedSources = [
       {
-        name: 'adsb.fi (codetabs)',
+        name: 'adsb.fi (relay 1)',
         cooldownUntil: 0,
         fetchJson: async (lat, lon, rad, signal) => {
           const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
@@ -188,7 +186,7 @@
         }
       },
       {
-        name: 'airplanes.live (codetabs)',
+        name: 'airplanes.live (relay 1)',
         cooldownUntil: 0,
         fetchJson: async (lat, lon, rad, signal) => {
           const target = `https://api.airplanes.live/v2/point/${lat}/${lon}/${rad}`;
@@ -198,7 +196,7 @@
         }
       },
       {
-        name: 'adsb.fi (allorigins)',
+        name: 'adsb.fi (relay 2)',
         cooldownUntil: 0,
         fetchJson: async (lat, lon, rad, signal) => {
           const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
@@ -207,27 +205,18 @@
           const wrapper = await res.json();
           return JSON.parse(wrapper.contents);
         }
-      },
-      {
-        name: 'airplanes.live (direct)',
-        cooldownUntil: 0,
-        fetchJson: async (lat, lon, rad, signal) => {
-          const res = await fetch(`https://api.airplanes.live/v2/point/${lat}/${lon}/${rad}`, { signal });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return await res.json();
-        }
       }
     ];
 
     async function getRadarData() {
       const now = Date.now();
-      let lastErr = 'All feeds cooling down';
+      let lastErr = 'Feeds cooling down';
 
       for (const feed of feedSources) {
         if (now < feed.cooldownUntil) continue;
         try {
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000);
+          const timeoutId = setTimeout(() => controller.abort(), 9000);
           const data = await feed.fetchJson(currentLat, currentLon, currentRadius, controller.signal);
           clearTimeout(timeoutId);
 
@@ -236,7 +225,7 @@
           }
           throw new Error('Empty payload');
         } catch (err) {
-          feed.cooldownUntil = now + 30000;
+          feed.cooldownUntil = now + 20000;
           lastErr = `${feed.name}: ${err.message}`;
         }
       }
@@ -345,7 +334,6 @@
       const heading = plane.track || 0;
       const iconColor = isSelected ? '#f59e0b' : '#38bdf8';
 
-      // Static update: only append to trail when new coordinates arrive
       if (!aircraftHistory[plane.hex]) aircraftHistory[plane.hex] = [];
       const history = aircraftHistory[plane.hex];
       const last = history[history.length - 1];
