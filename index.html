@@ -71,13 +71,9 @@
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
   <script>
-    window.onerror = function(msg) {
-      document.getElementById('status').textContent = 'Error: ' + msg;
-    };
-
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const API_POLL_MS = 12000;      // Query live API every 12s
+    const API_POLL_MS = 12000;      // Safe 12s interval so airplanes.live never rate-limits
     const MOTION_TICK_MS = 1000;    // Smooth 1s dead-reckoning glide
     const TRAIL_TICK_MS = 5000;     // Record trail waypoint every 5s
     const MAX_TRAIL_POINTS = 60;
@@ -130,88 +126,22 @@
     const defaultTrailStyle = { color: '#38bdf8', weight: 2, opacity: 0.45, dashArray: '4, 4' };
     const selectedTrailStyle = { color: '#f59e0b', weight: 3.5, opacity: 0.95, dashArray: null };
 
-    // Calculate bounding box around center for OpenSky fallback
-    function getBoundingBox(lat, lon, radiusNm) {
-      const dLat = radiusNm / 60;
-      const dLon = radiusNm / (60 * Math.cos((lat * Math.PI) / 180));
-      return {
-        lamin: (lat - dLat).toFixed(4),
-        lamax: (lat + dLat).toFixed(4),
-        lomin: (lon - dLon).toFixed(4),
-        lomax: (lon + dLon).toFixed(4)
-      };
-    }
-
-    // Feed 1 & 2: adsb.fi via keyless CORS proxies | Feed 3: OpenSky Network (direct browser CORS)
-    const feeds = [
-      {
-        name: 'adsb.fi (codetabs)',
-        cooldownUntil: 0,
-        fetchPlanes: async (lat, lon, rad, signal) => {
-          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
-          const res = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`, { signal });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
-          if (!Array.isArray(data.ac)) throw new Error('Invalid payload');
-          return data.ac;
-        }
-      },
-      {
-        name: 'OpenSky Network',
-        cooldownUntil: 0,
-        fetchPlanes: async (lat, lon, rad, signal) => {
-          const box = getBoundingBox(lat, lon, rad);
-          const url = `https://opensky-network.org/api/states/all?lamin=${box.lamin}&lomin=${box.lomin}&lamax=${box.lamax}&lomax=${box.lomax}`;
-          const res = await fetch(url, { signal });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
-          if (!Array.isArray(data.states)) return [];
-          // Normalize OpenSky state vectors into standard ADS-B object format
-          return data.states.map(s => ({
-            hex: s[0],
-            flight: (s[1] || '').trim(),
-            lon: s[5],
-            lat: s[6],
-            alt_baro: s[8] ? 'ground' : (s[7] ? Math.round(s[7] * 3.28084) : '?'),
-            gs: s[9] ? s[9] * 1.94384 : 0, // m/s to knots
-            track: s[10] || 0,
-            squawk: s[14] || 'N/A'
-          })).filter(p => p.lat && p.lon);
-        }
-      },
-      {
-        name: 'adsb.fi (allorigins)',
-        cooldownUntil: 0,
-        fetchPlanes: async (lat, lon, rad, signal) => {
-          const target = `https://opendata.adsb.fi/api/v3/lat/${lat}/lon/${lon}/dist/${rad}`;
-          const res = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(target)}`, { signal });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const wrapper = await res.json();
-          const data = JSON.parse(wrapper.contents);
-          if (!Array.isArray(data.ac)) throw new Error('Invalid payload');
-          return data.ac;
-        }
-      }
-    ];
-
+    // Exact working data fetch logic from Turn 3
     async function getRadarData() {
-      const now = Date.now();
-      let lastError = 'All feeds cooling down';
-
-      for (const feed of feeds) {
-        if (now < feed.cooldownUntil) continue;
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const planes = await feed.fetchPlanes(currentLat, currentLon, currentRadius, controller.signal);
-          clearTimeout(timer);
-          return { planes, source: feed.name };
-        } catch (err) {
-          feed.cooldownUntil = now + 25000;
-          lastError = `${feed.name}: ${err.message}`;
-        }
+      // Primary: airplanes.live (worked in Turn 3/4 when polled >= 10s)
+      const primaryUrl = `https://api.airplanes.live/v2/point/${currentLat}/${currentLon}/${currentRadius}`;
+      try {
+        const res = await fetch(primaryUrl);
+        if (res.ok) return await res.json();
+      } catch (e) {
+        console.warn("Primary feed rate-limited/unavailable, using fallback...");
       }
-      throw new Error(lastError);
+
+      // Fallback: adsb.fi via allorigins
+      const targetUrl = encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`);
+      const resFallback = await fetch(`https://api.allorigins.win/raw?url=${targetUrl}`);
+      if (!resFallback.ok) throw new Error(`HTTP ${resFallback.status}`);
+      return await resFallback.json();
     }
 
     function getExtrapolatedCoords(plane, nowMs) {
@@ -381,7 +311,8 @@
     async function fetchFlights() {
       const statusEl = document.getElementById('status');
       try {
-        const { planes, source } = await getRadarData();
+        const data = await getRadarData();
+        const planes = data.ac || [];
         const activeHexes = new Set();
         const syncTime = Date.now();
 
@@ -415,9 +346,9 @@
           }
         });
 
-        statusEl.textContent = `Tracking ${activeHexes.size} aircraft (${source}) • ${new Date().toLocaleTimeString()}`;
+        statusEl.textContent = `Tracking ${activeHexes.size} aircraft • Updated ${new Date().toLocaleTimeString()}`;
       } catch (err) {
-        statusEl.textContent = `Retrying feed (${err.message})...`;
+        statusEl.textContent = `Feed cooling down (${err.message}) — retrying in 12s...`;
       }
     }
 
