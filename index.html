@@ -31,7 +31,7 @@
     }
     .title { font-size: 1.1rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
     .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    input, button {
+    input, select, button {
       padding: 6px 10px;
       border-radius: 6px;
       border: 1px solid #475569;
@@ -39,7 +39,7 @@
       color: #f8fafc;
       font-size: 0.9rem;
     }
-    input { width: 105px; }
+    input { width: 100px; }
     button {
       background: #2563eb;
       border-color: #2563eb;
@@ -50,7 +50,7 @@
     button.secondary { background: #334155; border-color: #475569; }
     button.secondary:hover { background: #475569; }
     #status { font-size: 0.85rem; color: #94a3b8; }
-    #map { flex: 1; width: 100%; }
+    #map { flex: 1; width: 100%; background: #0f172a; }
 
     /* Custom Plane Marker */
     .plane-icon {
@@ -58,17 +58,63 @@
       line-height: 22px;
       text-align: center;
       color: #38bdf8;
-      text-shadow: 0 0 4px #000;
+      text-shadow: 0 0 4px #000, 0 0 2px #000;
       transition: transform 0.3s linear;
     }
+
+    /* Popup Styling */
     .leaflet-popup-content-wrapper {
       background: #1e293b;
       color: #f8fafc;
-      border-radius: 8px;
+      border-radius: 10px;
+      border: 1px solid #334155;
+      min-width: 260px;
     }
     .leaflet-popup-tip { background: #1e293b; }
-    .popup-table { font-size: 0.85rem; line-height: 1.5; }
-    .popup-table strong { color: #38bdf8; }
+    .popup-card { font-size: 0.85rem; line-height: 1.45; }
+    .popup-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      border-bottom: 1px solid #334155;
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+    }
+    .popup-header strong { font-size: 1.05rem; color: #38bdf8; }
+    .popup-airline { font-size: 0.78rem; color: #94a3b8; }
+    .popup-photo {
+      width: 100%;
+      height: 140px;
+      object-fit: cover;
+      border-radius: 6px;
+      margin-bottom: 4px;
+      background: #0f172a;
+      display: block;
+    }
+    .photo-credit {
+      font-size: 0.7rem;
+      color: #64748b;
+      text-align: right;
+      margin-bottom: 8px;
+    }
+    .route-box {
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 8px;
+    }
+    .route-row { margin-bottom: 4px; }
+    .route-row:last-child { margin-bottom: 0; }
+    .route-label { color: #94a3b8; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .route-val { font-weight: 600; color: #f8fafc; }
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 10px;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+    }
   </style>
 </head>
 <body>
@@ -78,9 +124,14 @@
     <div class="controls">
       <label>Lat: <input type="number" id="lat" step="0.0001" /></label>
       <label>Lon: <input type="number" id="lon" step="0.0001" /></label>
-      <label>Radius (nm): <input type="number" id="radius" value="25" min="5" max="250" style="width:70px;" /></label>
+      <label>Radius (nm): <input type="number" id="radius" value="25" min="5" max="250" style="width:65px;" /></label>
       <button onclick="updateLocation()">Set Location</button>
-      <button class="secondary" onclick="useMyGPS()">📍 Use GPS</button>
+      <button class="secondary" onclick="useMyGPS()">📍 GPS</button>
+      <select id="mapStyle" onchange="changeMapStyle()" title="Map Theme">
+        <option value="esriDark">Dark Map</option>
+        <option value="osm">Street Map</option>
+        <option value="satellite">Satellite</option>
+      </select>
     </div>
     <div id="status">Loading radar...</div>
   </header>
@@ -94,7 +145,7 @@
     // 1. SET YOUR DEFAULT HOME COORDINATES HERE
     const DEFAULT_LAT = 51.2833;
     const DEFAULT_LON = -0.8414;
-    const REFRESH_MS = 10000; // 10 seconds
+    const REFRESH_MS = 10000;
 
     let currentLat = parseFloat(localStorage.getItem('radar_lat')) || DEFAULT_LAT;
     let currentLon = parseFloat(localStorage.getItem('radar_lon')) || DEFAULT_LON;
@@ -104,12 +155,35 @@
     document.getElementById('lon').value = currentLon;
     document.getElementById('radius').value = currentRadius;
 
-    // 2. INITIALIZE MAP (Dark Theme)
-    const map = L.map('map').setView([currentLat, currentLon], 10);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      attribution: '&copy; OpenStreetMap &copy; CARTO | ADS-B Data',
-      maxZoom: 18
-    }).addTo(map);
+    // 2. KEYLESS BASEMAPS (NO CARTO API KEY NEEDED)
+    const tileLayers = {
+      esriDark: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+        attribution: 'Tiles &copy; Esri | ADS-B Data',
+        maxZoom: 16
+      }),
+      osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors | ADS-B Data',
+        maxZoom: 19
+      }),
+      satellite: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        attribution: 'Tiles &copy; Esri | ADS-B Data',
+        maxZoom: 18
+      })
+    };
+
+    const map = L.map('map', {
+      center: [currentLat, currentLon],
+      zoom: 10,
+      layers: [tileLayers.esriDark]
+    });
+
+    let activeTileLayer = tileLayers.esriDark;
+    function changeMapStyle() {
+      const choice = document.getElementById('mapStyle').value;
+      map.removeLayer(activeTileLayer);
+      activeTileLayer = tileLayers[choice];
+      activeTileLayer.addTo(map);
+    }
 
     let homeMarker = L.circleMarker([currentLat, currentLon], {
       radius: 6, color: '#ef4444', fillColor: '#ef4444', fillOpacity: 1
@@ -123,10 +197,148 @@
     }).addTo(map);
 
     let aircraftMarkers = {};
+    let aircraftDataMap = {};
+    let detailsCache = {}; // Cache route & photo lookups per flight
 
-    // 3. FETCH WITH DIRECT CORS API + PROXY FALLBACK
+    // 3. BUILD POPUP HTML
+    function buildPopupHtml(plane, extra = null) {
+      const callsign = (plane.flight || plane.r || plane.hex).trim();
+      const alt = plane.alt_baro === "ground" ? "On Ground" : `${plane.alt_baro || '?'} ft`;
+      const speed = plane.gs ? `${Math.round(plane.gs)} kts` : 'N/A';
+      const heading = plane.track || 0;
+      const type = extra?.aircraftType || plane.t || 'Unknown Type';
+      const reg = plane.r || extra?.reg || 'N/A';
+      const airline = extra?.airline || '';
+
+      let photoSection = '';
+      if (extra?.photoUrl) {
+        photoSection = `
+          <img class="popup-photo" src="${extra.photoUrl}" alt="${callsign}" />
+          <div class="photo-credit">Photo: ${extra.photographer || 'Planespotters.net'}</div>
+        `;
+      }
+
+      let routeSection = `<div class="route-box"><div class="route-label">Loading route & aircraft details...</div></div>`;
+      if (extra) {
+        routeSection = `
+          <div class="route-box">
+            <div class="route-row">
+              <div class="route-label">From</div>
+              <div class="route-val">${extra.origin || 'Route unavailable'}</div>
+            </div>
+            <div class="route-row">
+              <div class="route-label">To</div>
+              <div class="route-val">${extra.destination || 'Route unavailable'}</div>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="popup-card">
+          <div class="popup-header">
+            <div>
+              <strong>${callsign}</strong>
+              ${airline ? `<div class="popup-airline">${airline}</div>` : ''}
+            </div>
+            <span style="font-size:0.8rem; color:#cbd5e1;">${type}</span>
+          </div>
+          ${photoSection}
+          ${routeSection}
+          <div class="telemetry-grid">
+            <div>Reg: <b>${reg}</b></div>
+            <div>Hex: <b>${plane.hex.toUpperCase()}</b></div>
+            <div>Alt: <b>${alt}</b></div>
+            <div>Speed: <b>${speed}</b></div>
+            <div>Heading: <b>${Math.round(heading)}°</b></div>
+            <div>Squawk: <b>${plane.squawk || 'N/A'}</b></div>
+          </div>
+        </div>
+      `;
+    }
+
+    // 4. FETCH ROUTE (CITY/COUNTRY) & PHOTO WHEN A PLANE IS CLICKED
+    async function loadFlightDetails(hex) {
+      const plane = aircraftDataMap[hex];
+      const marker = aircraftMarkers[hex];
+      if (!plane || !marker) return;
+
+      const callsign = (plane.flight || '').trim();
+      const cacheKey = `${hex}_${callsign}`;
+
+      if (detailsCache[cacheKey]) {
+        marker.setPopupContent(buildPopupHtml(plane, detailsCache[cacheKey]));
+        return;
+      }
+
+      const info = {
+        origin: 'Not broadcast / Private flight',
+        destination: 'Not broadcast / Private flight',
+        airline: '',
+        aircraftType: plane.t || '',
+        reg: plane.r || '',
+        photoUrl: null,
+        photographer: ''
+      };
+
+      // Lookup 1: Route & Aircraft metadata via adsbdb.com
+      try {
+        const queryUrl = callsign
+          ? `https://api.adsbdb.com/v0/aircraft/${hex}?callsign=${encodeURIComponent(callsign)}`
+          : `https://api.adsbdb.com/v0/aircraft/${hex}`;
+        const res = await fetch(queryUrl);
+        if (res.ok) {
+          const json = await res.json();
+          const ac = json.response?.aircraft;
+          const route = json.response?.flightroute;
+
+          if (ac) {
+            info.aircraftType = ac.type ? `${ac.manufacturer || ''} ${ac.type}`.trim() : info.aircraftType;
+            info.reg = ac.registration || info.reg;
+            if (ac.url_photo) {
+              info.photoUrl = ac.url_photo;
+              info.photographer = 'Airport-Data';
+            }
+          }
+          if (route?.airline?.name) {
+            info.airline = route.airline.name;
+          }
+          if (route?.origin) {
+            const o = route.origin;
+            info.origin = `${o.municipality || o.name}, ${o.country_name || o.country_iso_name} (${o.iata_code || o.icao_code})`;
+          }
+          if (route?.destination) {
+            const d = route.destination;
+            info.destination = `${d.municipality || d.name}, ${d.country_name || d.country_iso_name} (${d.iata_code || d.icao_code})`;
+          }
+        }
+      } catch (e) {
+        console.warn('Route lookup error:', e);
+      }
+
+      // Lookup 2: High-res spotter photo via Planespotters.net public API
+      try {
+        const photoRes = await fetch(`https://api.planespotters.net/pub/photos/hex/${hex}`);
+        if (photoRes.ok) {
+          const photoJson = await photoRes.json();
+          if (photoJson.photos && photoJson.photos.length > 0) {
+            const p = photoJson.photos[0];
+            info.photoUrl = p.thumbnail_large?.src || p.thumbnail?.src || info.photoUrl;
+            info.photographer = p.photographer || 'Planespotters.net';
+          }
+        }
+      } catch (e) {
+        console.warn('Photo lookup error:', e);
+      }
+
+      detailsCache[cacheKey] = info;
+      if (aircraftMarkers[hex]) {
+        aircraftMarkers[hex].setPopupContent(buildPopupHtml(aircraftDataMap[hex], info));
+      }
+    }
+
+    // 5. FETCH LIVE RADAR POSITIONS
     async function getRadarData() {
-      // Primary: airplanes.live (supports browser CORS directly, no API key)
       const primaryUrl = `https://api.airplanes.live/v2/point/${currentLat}/${currentLon}/${currentRadius}`;
       try {
         const res = await fetch(primaryUrl);
@@ -135,7 +347,6 @@
         console.warn("Primary feed failed, trying fallback...", e);
       }
 
-      // Fallback: adsb.fi routed through allorigins CORS proxy
       const targetUrl = encodeURIComponent(`https://opendata.adsb.fi/api/v3/lat/${currentLat}/lon/${currentLon}/dist/${currentRadius}`);
       const fallbackUrl = `https://api.allorigins.win/raw?url=${targetUrl}`;
       const resFallback = await fetch(fallbackUrl);
@@ -149,19 +360,16 @@
       try {
         const data = await getRadarData();
         const planes = data.ac || [];
-
         const activeHexes = new Set();
 
         planes.forEach(plane => {
           if (!plane.lat || !plane.lon) return;
           activeHexes.add(plane.hex);
+          aircraftDataMap[plane.hex] = plane;
 
-          const callsign = (plane.flight || plane.r || plane.hex).trim();
-          const alt = plane.alt_baro === "ground" ? "On Ground" : `${plane.alt_baro || '?'} ft`;
-          const speed = plane.gs ? `${Math.round(plane.gs)} kts` : 'N/A';
           const heading = plane.track || 0;
-          const type = plane.t || 'Unknown';
-          const reg = plane.r || 'N/A';
+          const callsign = (plane.flight || '').trim();
+          const cachedDetails = detailsCache[`${plane.hex}_${callsign}`] || null;
 
           const iconHtml = `<div class="plane-icon" style="transform: rotate(${heading - 45}deg);">✈</div>`;
           const customIcon = L.divIcon({
@@ -171,24 +379,19 @@
             iconAnchor: [12, 12]
           });
 
-          const popupContent = `
-            <div class="popup-table">
-              <strong>${callsign}</strong> (${type})<br/>
-              Reg: ${reg} | Hex: ${plane.hex.toUpperCase()}<br/>
-              Altitude: <b>${alt}</b><br/>
-              Speed: <b>${speed}</b><br/>
-              Heading: ${Math.round(heading)}°
-            </div>
-          `;
-
           if (aircraftMarkers[plane.hex]) {
             aircraftMarkers[plane.hex].setLatLng([plane.lat, plane.lon]);
             aircraftMarkers[plane.hex].setIcon(customIcon);
-            aircraftMarkers[plane.hex].setPopupContent(popupContent);
+            if (aircraftMarkers[plane.hex].isPopupOpen()) {
+              aircraftMarkers[plane.hex].setPopupContent(buildPopupHtml(plane, cachedDetails));
+            }
           } else {
-            aircraftMarkers[plane.hex] = L.marker([plane.lat, plane.lon], { icon: customIcon })
+            const marker = L.marker([plane.lat, plane.lon], { icon: customIcon })
               .addTo(map)
-              .bindPopup(popupContent);
+              .bindPopup(buildPopupHtml(plane, cachedDetails));
+
+            marker.on('popupopen', () => loadFlightDetails(plane.hex));
+            aircraftMarkers[plane.hex] = marker;
           }
         });
 
@@ -196,6 +399,7 @@
           if (!activeHexes.has(hex)) {
             map.removeLayer(aircraftMarkers[hex]);
             delete aircraftMarkers[hex];
+            delete aircraftDataMap[hex];
           }
         });
 
@@ -206,7 +410,7 @@
       }
     }
 
-    // 4. LOCATION CONTROLS
+    // 6. LOCATION CONTROLS
     function updateLocation() {
       currentLat = parseFloat(document.getElementById('lat').value);
       currentLon = parseFloat(document.getElementById('lon').value);
